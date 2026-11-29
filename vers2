@@ -21,7 +21,11 @@
       recon_database, recon_schema    -> ARCHIVE_CONFIG and ARCHIVE_RUN_LOG
     (config_table arg can still override the config location for one run)
 
-    archive_date: YYYYMMDD - the archive window starts on that day
+    archive_date: YYYYMMDD - the archive window starts on that day (inclusive)
+    end_date    : optional YYYYMMDD - window ends BEFORE this day (exclusive).
+                  Default: current_date - default_lag_days (5), i.e. the last
+                  5 days are never archived.
+                  Source: --args end_date > --vars archive_end_date > env DBT_ARCHIVE_END_DATE
 
     archive_date source (first one set wins):
       --args '{"archive_date": "..."}'  >  --vars '{"archive_date": "..."}'  >  env var DBT_ARCHIVE_DATE
@@ -32,10 +36,13 @@
       dbt run-operation archive_historical_records          # uses DBT_ARCHIVE_DATE
       dbt run-operation archive_historical_records --args '{"archive_date": "20200101", "table_name": "HCP_BOARD_CERTIFICATION"}'
       dbt run-operation archive_historical_records --args '{"archive_date": "20200101", "dry_run": true}'
+      dbt run-operation archive_historical_records --args '{"archive_date": "20261001", "end_date": "20261201"}'
     ====================================================================== -#}
 
 {% macro archive_historical_records(
         archive_date=none,
+        end_date=none,
+        default_lag_days=5,
         config_table=none,
         table_name=none,
         months_to_archive=60,
@@ -63,6 +70,23 @@
     {# reject impossible dates like 20230231 #}
     {% set _ = modules.datetime.datetime.strptime(archive_date, '%Y%m%d') %}
 
+    {# Optional end_date (YYYYMMDD, EXCLUSIVE): --args > --vars > env var DBT_ARCHIVE_END_DATE #}
+    {% set end_date = end_date
+                      or var('archive_end_date', none)
+                      or env_var('DBT_ARCHIVE_END_DATE', '') %}
+    {% set end_date = (end_date | string | trim) if end_date else none %}
+    {% if end_date %}
+        {% if not modules.re.match('^[0-9]{8}$', end_date) %}
+            {{ exceptions.raise_compiler_error(
+                "end_date must be YYYYMMDD (exclusive), got: '" ~ end_date ~ "'") }}
+        {% endif %}
+        {% set _ = modules.datetime.datetime.strptime(end_date, '%Y%m%d') %}
+        {% if end_date <= archive_date %}
+            {{ exceptions.raise_compiler_error(
+                "end_date (" ~ end_date ~ ") must be after archive_date (" ~ archive_date ~ ")") }}
+        {% endif %}
+    {% endif %}
+
     {#----------------------------------------------------------------------#}
     {# 2. Environment-specific names from project vars                      #}
     {#----------------------------------------------------------------------#}
@@ -87,8 +111,9 @@
 
     {#----------------------------------------------------------------------#}
     {# 3. Batch ID + archive window                                         #}
-    {#    [start, least(start + N months, first day of current month))      #}
-    {#    Never touches the current month.                                  #}
+    {#    [archive_date, least(archive_date + N months, cutoff))            #}
+    {#    cutoff = end_date if given, else current_date - default_lag_days  #}
+    {#    (default never touches the last 5 days of loads)                  #}
     {#----------------------------------------------------------------------#}
 
     {% set archive_batch_id =
@@ -97,9 +122,11 @@
          ~ invocation_id[:8] %}
 
     {% set start_dt_sql = "to_date('" ~ archive_date ~ "', 'YYYYMMDD')" %}
+    {% set cutoff_sql = ("to_date('" ~ end_date ~ "', 'YYYYMMDD')") if end_date
+                        else ("dateadd(day, -" ~ (default_lag_days | int) ~ ", current_date())") %}
     {% set end_excl_sql =
             "least(add_months(" ~ start_dt_sql ~ ", " ~ months_to_archive ~ "), "
-         ~ "date_trunc('month', current_date()))" %}
+         ~ cutoff_sql ~ ")" %}
 
     {% set range_filter %}
         {{ ts_column }} >= {{ start_dt_sql }}
@@ -109,6 +136,8 @@
     {{ log('==================================================================', info=True) }}
     {{ log('Archive run    : ' ~ archive_batch_id ~ (' [DRY RUN]' if dry_run else ''), info=True) }}
     {{ log('Target name    : ' ~ target.name, info=True) }}
+    {{ log('Window         : >= ' ~ archive_date ~ '  and  < least(+' ~ months_to_archive ~ ' months, '
+           ~ (end_date if end_date else 'current_date - ' ~ (default_lag_days | int) ~ ' days') ~ ')', info=True) }}
     {{ log('Config table   : ' ~ config_table, info=True) }}
     {{ log('Archive tables : ' ~ tgt_db ~ '.' ~ tgt_schema ~ '.<table>_ARCHIVE', info=True) }}
     {{ log('Run log table  : ' ~ run_log_table, info=True) }}
