@@ -454,3 +454,6 @@ $$
         '{{ val | string | replace("'", "''") }}'
     {%- endif -%}
 {%- endmacro %}
+
+
+dbt run-operation archive_historical_records --args '{"archive_date": "20261001", "end_date": "20261129"}'
