@@ -1,0 +1,378 @@
+{#- ======================================================================
+    archive_historical_records
+    ----------------------------------------------------------------------
+    COPY-ONLY archive: copies new rows from each active table in the archive
+    config into <tgt_database>.<tgt_schema>.<table>_ARCHIVE.
+    Source tables are NEVER modified (no delete).
+
+    No gaps / no duplicates (source keeps all rows, so we compare):
+      - High-water mark  = max(INSRT_TS) already in the archive table
+      - Candidate rows   = start_date <= INSRT_TS < end_date
+                           and INSRT_TS >= (high-water mark date - lookback_days)
+      - A candidate is copied only if the same row (hash of ALL source
+        columns + INSRT_TS) is not already in the archive table.
+      - 1st run          : no high-water mark -> copies the full backlog
+      - Daily runs       : copy only new rows
+      - Missed runs      : next run catches up automatically
+      - Late rows        : rows arriving up to lookback_days "in the past"
+                           are still caught. lookback_days=none compares the
+                           whole window every run (complete, slower).
+      - Re-running       : finds nothing new -> NO_DATA, never duplicates
+
+    Same safety as archive_historical_records:
+      - read-only structure check (both tables exist, archive = source
+        columns in same order + ARCHIVE_DATE, ARCHIVE_RUN_TS, ARCHIVE_BATCH_ID)
+      - each table in its own Snowflake Scripting block with EXCEPTION
+        handler: a failure rolls back that table only and the run continues
+      - one row per table in <recon_database>.<recon_schema>.ARCHIVE_RUN_LOG
+      - job fails at the end if any table failed
+    Archive tables are pre-created; this macro runs no DDL.
+
+    Requires helper macros _arch_var, _arch_str, _log_archive_run
+    (defined in archive_historical_records.sql in this package).
+
+    !! Use EITHER this macro OR archive_historical_records for a given table,
+       not both: if a table is copied here and later moved by the archive
+       macro, its rows would be in the archive table twice.
+
+    start_date (archive_date) : YYYYMMDD inclusive. Default 20260401.
+        --args archive_date > --vars archive_date > env DBT_ARCHIVE_DATE
+    end_date                  : YYYYMMDD exclusive. Default 20310401.
+        --args end_date > --vars archive_end_date > env DBT_ARCHIVE_END_DATE
+    lookback_days             : default 7; none = compare full window
+
+    Usage:
+      dbt run-operation copy_historical_records
+      dbt run-operation copy_historical_records --args '{"dry_run": true}'
+      dbt run-operation copy_historical_records --args '{"table_name": "HCP_BOARD_CERTIFICATION"}'
+      dbt run-operation copy_historical_records --args '{"lookback_days": null}'   # full reconcile
+    ====================================================================== -#}
+
+{% macro archive_historical_records(
+        archive_date=none,
+        end_date=none,
+        lookback_days=7,
+        config_table=none,
+        table_name=none,
+        ts_column='INSRT_TS',
+        dry_run=false
+    ) %}
+
+    {#----------------------------------------------------------------------#}
+    {# 1. Resolve and validate dates                                        #}
+    {#----------------------------------------------------------------------#}
+
+    {% set archive_date = (archive_date
+                           or var('archive_date', none)
+                           or env_var('DBT_ARCHIVE_DATE', '')
+                           or '20260401') | string | trim %}
+    {% set end_date     = (end_date
+                           or var('archive_end_date', none)
+                           or env_var('DBT_ARCHIVE_END_DATE', '')
+                           or '20310401') | string | trim %}
+
+    {% for d in [archive_date, end_date] %}
+        {% if not modules.re.match('^[0-9]{4}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])$', d) %}
+            {{ exceptions.raise_compiler_error("Dates must be YYYYMMDD, got: '" ~ d ~ "'") }}
+        {% endif %}
+        {% set _ = modules.datetime.datetime.strptime(d, '%Y%m%d') %}
+    {% endfor %}
+    {% if end_date <= archive_date %}
+        {{ exceptions.raise_compiler_error(
+            "end_date (" ~ end_date ~ ") must be after start date (" ~ archive_date ~ ")") }}
+    {% endif %}
+    {% if lookback_days is not none and (lookback_days | int) < 0 %}
+        {{ exceptions.raise_compiler_error("lookback_days must be >= 0 or null") }}
+    {% endif %}
+
+    {#----------------------------------------------------------------------#}
+    {# 2. Environment-specific names from project vars                      #}
+    {#----------------------------------------------------------------------#}
+
+    {% set tgt_db       = _arch_var('tgt_database') %}
+    {% set tgt_schema   = _arch_var('tgt_schema') %}
+    {% set recon_db     = _arch_var('recon_database') %}
+    {% set recon_schema = _arch_var('recon_schema') %}
+
+    {% set config_table  = config_table or (recon_db ~ '.' ~ recon_schema ~ '.ARCHIVE_CONFIG') %}
+    {% set run_log_table = recon_db ~ '.' ~ recon_schema ~ '.ARCHIVE_RUN_LOG' %}
+
+    {% if config_table is none or (config_table | string | trim) == ''
+          or (config_table | string).startswith('.') %}
+        {{ exceptions.raise_compiler_error(
+            "config_table resolved to '" ~ config_table ~ "'. Check vars recon_database / recon_schema "
+            ~ "for target.name='" ~ target.name ~ "', or pass config_table in --args.") }}
+    {% endif %}
+
+    {#----------------------------------------------------------------------#}
+    {# 3. Run date, batch id, window                                        #}
+    {#----------------------------------------------------------------------#}
+
+    {% set run_date = run_query("select to_char(current_date(), 'YYYYMMDD')").rows[0][0] | string %}
+    {% set archive_batch_id = 'COPY_' ~ run_date ~ '_'
+                              ~ modules.datetime.datetime.now().strftime('%H%M%S') ~ '_'
+                              ~ invocation_id[:8] %}
+
+    {% set start_dt_sql = "to_date('" ~ archive_date ~ "', 'YYYYMMDD')" %}
+    {% set end_excl_sql = "to_date('" ~ end_date ~ "', 'YYYYMMDD')" %}
+
+    {{ log('==================================================================', info=True) }}
+    {{ log('Copy run       : ' ~ archive_batch_id ~ (' [DRY RUN]' if dry_run else ''), info=True) }}
+    {{ log('Target name    : ' ~ target.name, info=True) }}
+    {{ log('Window         : ' ~ ts_column ~ ' >= ' ~ archive_date ~ '  and  < ' ~ end_date ~ ' (exclusive)', info=True) }}
+    {% set lookback_txt = ((lookback_days | int) ~ ' days before last copied ' ~ ts_column)
+                          if lookback_days is not none else 'full window (complete reconcile)' %}
+    {{ log('Lookback       : ' ~ lookback_txt, info=True) }}
+    {{ log('Config table   : ' ~ config_table, info=True) }}
+    {{ log('Run log table  : ' ~ run_log_table, info=True) }}
+    {{ log('==================================================================', info=True) }}
+
+    {#----------------------------------------------------------------------#}
+    {# 4. Read config                                                       #}
+    {#----------------------------------------------------------------------#}
+
+    {% set config_sql %}
+        select
+            coalesce(database_name, '{{ tgt_db }}') as database_name,
+            schema_name,
+            table_name
+        from {{ config_table }}
+        where active_flg = 'Y'
+        {% if table_name %}
+          and upper(table_name) = upper({{ _arch_str(table_name) }})
+        {% endif %}
+        order by table_name
+    {% endset %}
+
+    {% set config_rows = run_query(config_sql).rows %}
+
+    {% if config_rows | length == 0 %}
+        {{ log('No active tables found in ' ~ config_table
+               ~ (' for ' ~ table_name if table_name else '') ~ '. Nothing to do.', info=True) }}
+        {{ return(none) }}
+    {% endif %}
+
+    {% set ns = namespace(success=0, no_data=0, failed=0, failed_tables=[]) %}
+
+    {#----------------------------------------------------------------------#}
+    {# 5. Process each table                                                #}
+    {#----------------------------------------------------------------------#}
+
+    {% for row in config_rows %}
+
+        {% set database_name = row[0] | upper %}
+        {% set schema_name   = row[1] | upper %}
+        {% set source_table  = row[2] | upper %}
+
+        {% set src_table          = database_name ~ '.' ~ schema_name ~ '.' ~ source_table %}
+        {% set archive_table_name = source_table ~ '_ARCHIVE' %}
+        {% set archive_table      = tgt_db ~ '.' ~ tgt_schema ~ '.' ~ archive_table_name %}
+
+        {{ log('[' ~ loop.index ~ '/' ~ loop.length ~ '] ' ~ src_table ~ '  ->  ' ~ archive_table, info=True) }}
+
+        {# ---- 5a. Structure check + ordered source column list (read-only) ---- #}
+        {% set struct_sql %}
+            with s as (
+                select column_name, ordinal_position
+                from {{ database_name }}.information_schema.columns
+                where table_schema = '{{ schema_name }}' and table_name = '{{ source_table }}'
+            ),
+            a as (
+                select column_name, ordinal_position
+                from {{ tgt_db }}.information_schema.columns
+                where table_schema = '{{ tgt_schema }}' and table_name = '{{ archive_table_name }}'
+            ),
+            n as (select count(*) as c from s)
+            select
+                (select c from n)                                          as src_cols,
+                (select count(*) from a)                                   as arc_cols,
+                (select count(*) from s join a
+                    on s.ordinal_position = a.ordinal_position
+                   and s.column_name      = a.column_name)                 as matched_cols,
+                (select coalesce(listagg(column_name, ',')
+                        within group (order by ordinal_position), '')
+                   from a where ordinal_position > (select c from n))      as extra_cols,
+                (select left(coalesce(listagg(
+                            '#' || coalesce(s.ordinal_position, a.ordinal_position) || ' '
+                            || coalesce(s.column_name, '<none>') || ' vs '
+                            || coalesce(a.column_name, '<none>'), ', ')
+                        within group (order by coalesce(s.ordinal_position, a.ordinal_position)), ''), 500)
+                   from s full outer join a on s.ordinal_position = a.ordinal_position
+                   where coalesce(s.ordinal_position, a.ordinal_position) <= (select c from n)
+                     and (s.column_name is distinct from a.column_name))   as mismatches,
+                (select coalesce(listagg('"' || column_name || '"', ', ')
+                        within group (order by ordinal_position), '')
+                   from s)                                                 as src_col_list,
+                (select count(*) from s where column_name = '{{ ts_column | upper }}') as has_ts
+        {% endset %}
+
+        {% set st = run_query(struct_sql).rows[0] %}
+        {% set src_cols = st[0] %}
+        {% set arc_cols = st[1] %}
+        {% set matched  = st[2] %}
+        {% set extra    = st[3] %}
+        {% set mism     = st[4] %}
+        {% set col_list = st[5] %}
+        {% set has_ts   = st[6] %}
+
+        {% set struct_err = none %}
+        {% if src_cols == 0 %}
+            {% set struct_err = 'Source table ' ~ src_table ~ ' not found (or no access)' %}
+        {% elif arc_cols == 0 %}
+            {% set struct_err = 'Archive table ' ~ archive_table ~ ' not found (or no access)' %}
+        {% elif has_ts == 0 %}
+            {% set struct_err = 'Column ' ~ ts_column ~ ' not found in ' ~ src_table %}
+        {% elif matched != src_cols %}
+            {% set struct_err = 'Column order/name mismatch vs source: ' ~ mism %}
+        {% elif extra != 'ARCHIVE_DATE,ARCHIVE_RUN_TS,ARCHIVE_BATCH_ID' %}
+            {% set struct_err = 'Archive table must end with ARCHIVE_DATE,ARCHIVE_RUN_TS,ARCHIVE_BATCH_ID; found: ' ~ (extra or '<none>') %}
+        {% endif %}
+
+        {% if struct_err %}
+
+            {{ log('    FAILED  : ' ~ struct_err, info=True) }}
+            {% set ns.failed = ns.failed + 1 %}
+            {% do ns.failed_tables.append(src_table) %}
+            {% do _log_archive_run(run_log_table, database_name, schema_name, source_table,
+                                   run_date, archive_batch_id, 0, 'FAILED', struct_err, dry_run) %}
+
+        {% else %}
+
+            {#--------------------------------------------------------------#}
+            {# Shared SQL pieces (same text used by dry run and the block)  #}
+            {#--------------------------------------------------------------#}
+
+            {# Lower bound: start date, or (last copied date - lookback) if later #}
+            {% if lookback_days is none %}
+                {% set lower_sql = start_dt_sql %}
+            {% else %}
+                {% set lower_sql =
+                    "greatest(" ~ start_dt_sql ~ ", coalesce((select dateadd(day, -" ~ (lookback_days | int)
+                    ~ ", max(" ~ ts_column ~ ")::date) from " ~ archive_table ~ "), " ~ start_dt_sql ~ "))" %}
+            {% endif %}
+
+            {% set candidate_sql %}
+                from {{ src_table }} s
+                where s.{{ ts_column }} >= {{ lower_sql }}
+                  and s.{{ ts_column }} <  {{ end_excl_sql }}
+                  and not exists (
+                        select 1
+                        from {{ archive_table }} a
+                        where a.{{ ts_column }} = s.{{ ts_column }}
+                          and a.{{ ts_column }} >= {{ lower_sql }}
+                          and hash({% for c in col_list.split(', ') %}a.{{ c }}{{ ', ' if not loop.last }}{% endfor %})
+                            = hash({% for c in col_list.split(', ') %}s.{{ c }}{{ ', ' if not loop.last }}{% endfor %})
+                  )
+            {% endset %}
+
+            {# ---- Profile (read-only): watermark, lower bound, new rows ---- #}
+            {% set pr = run_query(
+                    "select (select to_varchar(max(" ~ ts_column ~ ")) from " ~ archive_table ~ "), "
+                    ~ "to_varchar(" ~ lower_sql ~ "), count(*), "
+                    ~ "to_varchar(min(s." ~ ts_column ~ ")), to_varchar(max(s." ~ ts_column ~ ")) "
+                    ~ candidate_sql
+                ).rows[0] %}
+            {% set new_cnt = pr[2] %}
+
+            {{ log('    Last copied    : ' ~ (pr[0] or 'none (first load - full backlog)'), info=True) }}
+            {{ log('    Compare from   : ' ~ pr[1], info=True) }}
+            {{ log('    New rows       : ' ~ new_cnt
+                   ~ ((' (' ~ pr[3] ~ ' .. ' ~ pr[4] ~ ')') if new_cnt > 0 else ''), info=True) }}
+
+            {% if new_cnt == 0 %}
+
+                {% do _log_archive_run(run_log_table, database_name, schema_name, source_table,
+                                       run_date, archive_batch_id, 0, 'NO_DATA', none, dry_run) %}
+                {% set ns.no_data = ns.no_data + 1 %}
+
+            {% elif dry_run %}
+
+                {{ log('    [DRY RUN] structure OK; would copy ' ~ new_cnt ~ ' rows', info=True) }}
+
+            {% else %}
+
+                {#----------------------------------------------------------#}
+                {# 5b. Copy + validate in one Snowflake Scripting block.    #}
+                {#     Any SQL error is caught, rolled back, and returned.  #}
+                {#     Returns: STATUS|ROWS|MESSAGE                         #}
+                {#----------------------------------------------------------#}
+                {% set copy_block %}
+execute immediate $$
+declare
+    v_expected  integer default 0;
+    v_inserted  integer default 0;
+begin
+    begin transaction;
+
+    select count(*) into :v_expected
+    {{ candidate_sql }};
+
+    insert into {{ archive_table }}
+    select
+        s.*,
+        '{{ run_date }}',
+        current_timestamp(),
+        '{{ archive_batch_id }}'
+    {{ candidate_sql }};
+    v_inserted := SQLROWCOUNT;
+
+    if (v_inserted != v_expected) then
+        rollback;
+        return 'FAILED|0|Copy count mismatch: expected=' || v_expected || ', inserted=' || v_inserted;
+    end if;
+
+    commit;
+    return 'SUCCESS|' || v_inserted || '|';
+
+exception
+    when other then
+        rollback;
+        return 'FAILED|0|SQL error ' || sqlcode || ' (' || sqlstate || '): ' || sqlerrm;
+end;
+$$
+                {% endset %}
+
+                {% set result_txt = run_query(copy_block).rows[0][0] | string %}
+                {% set parts    = result_txt.split('|', 2) %}
+                {% set t_status = parts[0] %}
+                {% set t_rows   = (parts[1] if parts | length > 1 else 0) | int %}
+                {% set t_msg    = (parts[2] if parts | length > 2 else '') | trim %}
+
+                {% if t_status == 'SUCCESS' %}
+                    {% set ns.success = ns.success + 1 %}
+                    {{ log('    SUCCESS : ' ~ t_rows ~ ' rows copied (source unchanged)', info=True) }}
+                {% else %}
+                    {% set t_status = 'FAILED' %}
+                    {% set t_msg = t_msg or ('Unexpected block result: ' ~ result_txt) %}
+                    {% set ns.failed = ns.failed + 1 %}
+                    {% do ns.failed_tables.append(src_table) %}
+                    {{ log('    FAILED  : ' ~ t_msg, info=True) }}
+                {% endif %}
+
+                {% do _log_archive_run(run_log_table, database_name, schema_name, source_table,
+                                       run_date, archive_batch_id,
+                                       t_rows if t_status == 'SUCCESS' else 0,
+                                       t_status, (t_msg or none), dry_run) %}
+
+            {% endif %}
+
+        {% endif %}
+
+    {% endfor %}
+
+    {#----------------------------------------------------------------------#}
+    {# 6. Summary - fail the job if any table failed                        #}
+    {#----------------------------------------------------------------------#}
+
+    {{ log('==================================================================', info=True) }}
+    {{ log('Summary  -> success: ' ~ ns.success ~ ' | no_data: ' ~ ns.no_data
+           ~ ' | failed: ' ~ ns.failed, info=True) }}
+    {{ log('==================================================================', info=True) }}
+
+    {% if ns.failed > 0 %}
+        {{ exceptions.raise_compiler_error(
+            'Copy failed for ' ~ ns.failed ~ ' table(s): ' ~ (ns.failed_tables | join(', '))
+            ~ '. See ' ~ run_log_table ~ " where ARCHIVE_BATCH_ID = '" ~ archive_batch_id ~ "'") }}
+    {% endif %}
+
+{% endmacro %}
