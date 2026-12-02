@@ -28,8 +28,7 @@
       - job fails at the end if any table failed
     Archive tables are pre-created; this macro runs no DDL.
 
-    Requires helper macros _arch_var, _arch_str, _log_archive_run
-    (defined in archive_historical_records.sql in this package).
+    Self-contained: no helper macros required.
 
     !! Use EITHER this macro OR archive_historical_records for a given table,
        not both: if a table is copied here and later moved by the archive
@@ -48,7 +47,7 @@
       dbt run-operation copy_historical_records --args '{"lookback_days": null}'   # full reconcile
     ====================================================================== -#}
 
-{% macro archive_historical_records(
+{% macro archive_historical_records_1(
         archive_date=none,
         end_date=none,
         lookback_days=7,
@@ -89,10 +88,24 @@
     {# 2. Environment-specific names from project vars                      #}
     {#----------------------------------------------------------------------#}
 
-    {% set tgt_db       = _arch_var('tgt_database') %}
-    {% set tgt_schema   = _arch_var('tgt_schema') %}
-    {% set recon_db     = _arch_var('recon_database') %}
-    {% set recon_schema = _arch_var('recon_schema') %}
+    {# Project vars use YAML block style ( key: | ), so trim. Fail on missing / invalid_database. #}
+    {% set resolved = {} %}
+    {% for vname in ['tgt_database', 'tgt_schema', 'recon_database', 'recon_schema'] %}
+        {% set val = (var(vname, '') | string | trim | upper) %}
+        {% if val == '' %}
+            {{ exceptions.raise_compiler_error(
+                "Project var '" ~ vname ~ "' is not defined in dbt_project.yml.") }}
+        {% elif val == 'INVALID_DATABASE' %}
+            {{ exceptions.raise_compiler_error(
+                "Var '" ~ vname ~ "' resolved to invalid_database for target.name='" ~ target.name
+                ~ "'. Set Target name to dev / qa / stg / prd in your dbt Cloud credentials or environment.") }}
+        {% endif %}
+        {% do resolved.update({vname: val}) %}
+    {% endfor %}
+    {% set tgt_db       = resolved['tgt_database'] %}
+    {% set tgt_schema   = resolved['tgt_schema'] %}
+    {% set recon_db     = resolved['recon_database'] %}
+    {% set recon_schema = resolved['recon_schema'] %}
 
     {% set config_table  = config_table or (recon_db ~ '.' ~ recon_schema ~ '.ARCHIVE_CONFIG') %}
     {% set run_log_table = recon_db ~ '.' ~ recon_schema ~ '.ARCHIVE_RUN_LOG' %}
@@ -139,7 +152,7 @@
         from {{ config_table }}
         where active_flg = 'Y'
         {% if table_name %}
-          and upper(table_name) = upper({{ _arch_str(table_name) }})
+          and upper(table_name) = upper('{{ table_name | string | replace("'", "''") }}')
         {% endif %}
         order by table_name
     {% endset %}
@@ -163,6 +176,9 @@
         {% set database_name = row[0] | upper %}
         {% set schema_name   = row[1] | upper %}
         {% set source_table  = row[2] | upper %}
+
+        {# per-table result, written to ARCHIVE_RUN_LOG at the end of the iteration #}
+        {% set r = namespace(status=none, rows=0, msg=none) %}
 
         {% set src_table          = database_name ~ '.' ~ schema_name ~ '.' ~ source_table %}
         {% set archive_table_name = source_table ~ '_ARCHIVE' %}
@@ -233,8 +249,9 @@
             {{ log('    FAILED  : ' ~ struct_err, info=True) }}
             {% set ns.failed = ns.failed + 1 %}
             {% do ns.failed_tables.append(src_table) %}
-            {% do _log_archive_run(run_log_table, database_name, schema_name, source_table,
-                                   run_date, archive_batch_id, 0, 'FAILED', struct_err, dry_run) %}
+            {% set r.status = 'FAILED' %}
+            {% set r.rows   = 0 %}
+            {% set r.msg    = struct_err %}
 
         {% else %}
 
@@ -281,8 +298,9 @@
 
             {% if new_cnt == 0 %}
 
-                {% do _log_archive_run(run_log_table, database_name, schema_name, source_table,
-                                       run_date, archive_batch_id, 0, 'NO_DATA', none, dry_run) %}
+                {% set r.status = 'NO_DATA' %}
+            {% set r.rows   = 0 %}
+            {% set r.msg    = none %}
                 {% set ns.no_data = ns.no_data + 1 %}
 
             {% elif dry_run %}
@@ -349,13 +367,26 @@ $$
                     {{ log('    FAILED  : ' ~ t_msg, info=True) }}
                 {% endif %}
 
-                {% do _log_archive_run(run_log_table, database_name, schema_name, source_table,
-                                       run_date, archive_batch_id,
-                                       t_rows if t_status == 'SUCCESS' else 0,
-                                       t_status, (t_msg or none), dry_run) %}
+                {% set r.status = t_status %}
+            {% set r.rows   = t_rows if t_status == 'SUCCESS' else 0 %}
+            {% set r.msg    = (t_msg or none) %}
 
             {% endif %}
 
+        {% endif %}
+
+        {# ---- One audit row per table (skipped on dry run) ---- #}
+        {% if r.status and not dry_run %}
+            {% set msg_sql = "null" if (r.msg is none or (r.msg | string | trim) == '')
+                             else ("'" ~ (r.msg | string | replace("'", "''")) ~ "'") %}
+            {% do run_query(
+                "insert into " ~ run_log_table
+                ~ " (RUN_TS, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, ARCHIVE_DATE, ARCHIVE_BATCH_ID,"
+                ~ " ROWS_ARCHIVED, STATUS, ERROR_MESSAGE) values (current_timestamp(), '"
+                ~ database_name ~ "', '" ~ schema_name ~ "', '" ~ source_table ~ "', '"
+                ~ run_date ~ "', '" ~ archive_batch_id ~ "', " ~ (r.rows | int) ~ ", '"
+                ~ r.status ~ "', " ~ msg_sql ~ ")"
+            ) %}
         {% endif %}
 
     {% endfor %}
