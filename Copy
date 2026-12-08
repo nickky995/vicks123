@@ -39,18 +39,31 @@
     end_date                  : YYYYMMDD exclusive. Default 20310401.
         --args end_date > --vars archive_end_date > env DBT_ARCHIVE_END_DATE
     lookback_days             : default 7; none = compare full window
+    time_travel_days          : FIRST RUN ONLY (archive table empty for that
+                                table). Default 90; 0 or null = off.
+                                Also recovers rows that existed at any point
+                                in the last N days but are no longer in the
+                                source (deleted / overwritten), using daily
+                                Snowflake Time Travel snapshots, de-duplicated.
+                                Capped by the table's DATA_RETENTION_TIME_IN_DAYS
+                                and its age. Recovered rows get ARCHIVE_BATCH_ID
+                                ending in _TT.
+    time_travel_step_days     : snapshot interval in days (default 1)
 
     Usage:
-      dbt run-operation copy_historical_records
-      dbt run-operation copy_historical_records --args '{"dry_run": true}'
-      dbt run-operation copy_historical_records --args '{"table_name": "HCP_BOARD_CERTIFICATION"}'
-      dbt run-operation copy_historical_records --args '{"lookback_days": null}'   # full reconcile
+      dbt run-operation archive_historical_records
+      dbt run-operation archive_historical_records --args '{"dry_run": true}'
+      dbt run-operation archive_historical_records --args '{"table_name": "HCP_BOARD_CERTIFICATION"}'
+      dbt run-operation archive_historical_records --args '{"lookback_days": null}'   # full reconcile
+      dbt run-operation archive_historical_records --args '{"time_travel_days": 0}'   # first run without time travel
     ====================================================================== -#}
 
-{% macro archive_historical_records_1(
+{% macro archive_historical_records(
         archive_date=none,
         end_date=none,
         lookback_days=7,
+        time_travel_days=90,
+        time_travel_step_days=1,
         config_table=none,
         table_name=none,
         ts_column='INSRT_TS',
@@ -219,7 +232,13 @@
                 (select coalesce(listagg('"' || column_name || '"', ', ')
                         within group (order by ordinal_position), '')
                    from s)                                                 as src_col_list,
-                (select count(*) from s where column_name = '{{ ts_column | upper }}') as has_ts
+                (select count(*) from s where column_name = '{{ ts_column | upper }}') as has_ts,
+                (select retention_time
+                   from {{ database_name }}.information_schema.tables
+                  where table_schema = '{{ schema_name }}' and table_name = '{{ source_table }}') as retention_days,
+                (select datediff(second, created, current_timestamp())
+                   from {{ database_name }}.information_schema.tables
+                  where table_schema = '{{ schema_name }}' and table_name = '{{ source_table }}') as age_sec
         {% endset %}
 
         {% set st = run_query(struct_sql).rows[0] %}
@@ -230,6 +249,8 @@
         {% set mism     = st[4] %}
         {% set col_list = st[5] %}
         {% set has_ts   = st[6] %}
+        {% set ret_days = (st[7] or 0) | int %}
+        {% set age_sec  = (st[8] or 0) | int %}
 
         {% set struct_err = none %}
         {% if src_cols == 0 %}
@@ -296,7 +317,57 @@
             {{ log('    New rows       : ' ~ new_cnt
                    ~ ((' (' ~ pr[3] ~ ' .. ' ~ pr[4] ~ ')') if new_cnt > 0 else ''), info=True) }}
 
-            {% if new_cnt == 0 %}
+            {#----------------------------------------------------------#}
+            {# Time travel - FIRST RUN ONLY (nothing copied yet)         #}
+            {# Union of daily snapshots (UNION = de-duplicated), keeping  #}
+            {# only rows NOT in the current table (those are copied by    #}
+            {# the normal insert), within the start/end window.           #}
+            {#----------------------------------------------------------#}
+            {% set tt = namespace(offsets=[], max_sec=0, cnt=0, history_sql=none) %}
+            {% set first_run = pr[0] is none %}
+            {% if first_run and time_travel_days and (time_travel_days | int) > 0 %}
+                {% set tt.max_sec = [ (time_travel_days | int) * 86400,
+                                      ret_days * 86400 - 3600,
+                                      age_sec - 3600 ] | min %}
+                {% if tt.max_sec <= 0 %}
+                    {{ log('    Time travel    : skipped (retention_time=' ~ ret_days
+                           ~ ' days, table age=' ~ (age_sec // 86400) ~ ' days)', info=True) }}
+                {% else %}
+                    {% set step_sec = [ (time_travel_step_days | int), 1 ] | max * 86400 %}
+                    {% for k in range(step_sec, tt.max_sec, step_sec) %}
+                        {% do tt.offsets.append(k) %}
+                    {% endfor %}
+                    {% do tt.offsets.append(tt.max_sec) %}
+                    {% set hash_cols_h = [] %}{% set hash_cols_s = [] %}
+                    {% for c in col_list.split(', ') %}
+                        {% do hash_cols_h.append('h.' ~ c) %}{% do hash_cols_s.append('s.' ~ c) %}
+                    {% endfor %}
+                    {% set history_sql %}
+                from (
+                    {% for off in tt.offsets %}
+                    select {{ col_list }}
+                    from {{ src_table }} at(offset => -{{ off }})
+                    where {{ ts_column }} >= {{ start_dt_sql }}
+                      and {{ ts_column }} <  {{ end_excl_sql }}
+                    {{ 'union' if not loop.last }}
+                    {% endfor %}
+                ) h
+                where not exists (
+                        select 1
+                        from {{ src_table }} s
+                        where s.{{ ts_column }} = h.{{ ts_column }}
+                          and hash({{ hash_cols_s | join(', ') }}) = hash({{ hash_cols_h | join(', ') }})
+                )
+                    {% endset %}
+                    {% set tt.history_sql = history_sql %}
+                    {% set tt.cnt = run_query("select count(*) " ~ tt.history_sql).rows[0][0] %}
+                    {{ log('    Time travel    : ' ~ tt.offsets | length ~ ' snapshots over last '
+                           ~ ((tt.max_sec / 86400) | round(1)) ~ ' days (retention ' ~ ret_days ~ ' days) -> '
+                           ~ tt.cnt ~ ' rows no longer in source', info=True) }}
+                {% endif %}
+            {% endif %}
+
+            {% if new_cnt + tt.cnt == 0 %}
 
                 {% set r.status = 'NO_DATA' %}
             {% set r.rows   = 0 %}
@@ -305,7 +376,8 @@
 
             {% elif dry_run %}
 
-                {{ log('    [DRY RUN] structure OK; would copy ' ~ new_cnt ~ ' rows', info=True) }}
+                {{ log('    [DRY RUN] structure OK; would copy ' ~ new_cnt ~ ' current rows'
+                       ~ (' + ' ~ tt.cnt ~ ' time-travel rows' if tt.history_sql else ''), info=True) }}
 
             {% else %}
 
@@ -319,6 +391,8 @@ execute immediate $$
 declare
     v_expected  integer default 0;
     v_inserted  integer default 0;
+    v_tt_exp    integer default 0;
+    v_tt_ins    integer default 0;
 begin
     begin transaction;
 
@@ -338,9 +412,27 @@ begin
         rollback;
         return 'FAILED|0|Copy count mismatch: expected=' || v_expected || ', inserted=' || v_inserted;
     end if;
+{% if tt.history_sql %}
+    -- First run only: rows recovered via Time Travel (not in current source)
+    select count(*) into :v_tt_exp
+    {{ tt.history_sql }};
 
+    insert into {{ archive_table }}
+    select
+        h.*,
+        '{{ run_date }}',
+        current_timestamp(),
+        '{{ archive_batch_id }}_TT'
+    {{ tt.history_sql }};
+    v_tt_ins := SQLROWCOUNT;
+
+    if (v_tt_ins != v_tt_exp) then
+        rollback;
+        return 'FAILED|0|Time travel count mismatch: expected=' || v_tt_exp || ', inserted=' || v_tt_ins;
+    end if;
+{% endif %}
     commit;
-    return 'SUCCESS|' || v_inserted || '|';
+    return 'SUCCESS|' || (v_inserted + v_tt_ins) || '|' || v_tt_ins;
 
 exception
     when other then
@@ -358,7 +450,8 @@ $$
 
                 {% if t_status == 'SUCCESS' %}
                     {% set ns.success = ns.success + 1 %}
-                    {{ log('    SUCCESS : ' ~ t_rows ~ ' rows copied (source unchanged)', info=True) }}
+                    {{ log('    SUCCESS : ' ~ t_rows ~ ' rows copied (source unchanged)'
+                           ~ ((' incl ' ~ t_msg ~ ' time-travel rows') if (t_msg and t_msg != '0') else ''), info=True) }}
                 {% else %}
                     {% set t_status = 'FAILED' %}
                     {% set t_msg = t_msg or ('Unexpected block result: ' ~ result_txt) %}
@@ -369,7 +462,7 @@ $$
 
                 {% set r.status = t_status %}
             {% set r.rows   = t_rows if t_status == 'SUCCESS' else 0 %}
-            {% set r.msg    = (t_msg or none) %}
+            {% set r.msg    = (t_msg or none) if t_status != 'SUCCESS' else none %}
 
             {% endif %}
 
