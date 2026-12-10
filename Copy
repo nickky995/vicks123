@@ -42,8 +42,11 @@
                                 table). Default 90; 0 or null = off.
                                 Also recovers rows that existed at any point
                                 in the last N days but are no longer in the
-                                source (deleted / overwritten), using daily
-                                Snowflake Time Travel snapshots, de-duplicated.
+                                source (deleted / overwritten), reading one
+                                Snowflake Time Travel snapshot per statement,
+                                de-duplicated against the archive table.
+                                Runs inside the protected block: a Snowflake
+                                error fails only that table.
                                 Capped by the table's DATA_RETENTION_TIME_IN_DAYS
                                 and its age. Recovered rows get ARCHIVE_BATCH_ID
                                 ending in _TT.
@@ -332,11 +335,11 @@
 
             {#----------------------------------------------------------#}
             {# Time travel - FIRST RUN ONLY (nothing copied yet)         #}
-            {# Union of daily snapshots (UNION = de-duplicated), keeping  #}
-            {# only rows NOT in the current table (those are copied by    #}
-            {# the normal insert), within the start/end window.           #}
+            {# Plan only here (no query). The block reads ONE snapshot    #}
+            {# per statement, so each query stays small and any error is  #}
+            {# caught by the block's exception handler.                   #}
             {#----------------------------------------------------------#}
-            {% set tt = namespace(offsets=[], max_sec=0, cnt=0, history_sql=none) %}
+            {% set tt = namespace(offsets=[], max_sec=0, enabled=false) %}
             {% set first_run = pr[0] is none %}
             {% if first_run and time_travel_days and (time_travel_days | int) > 0 %}
                 {% set tt.max_sec = [ (time_travel_days | int) * 86400,
@@ -351,36 +354,18 @@
                         {% do tt.offsets.append(k) %}
                     {% endfor %}
                     {% do tt.offsets.append(tt.max_sec) %}
-                    {% set hash_cols_h = [] %}{% set hash_cols_s = [] %}
-                    {% for c in col_list.split(', ') %}
-                        {% do hash_cols_h.append('h.' ~ c) %}{% do hash_cols_s.append('s.' ~ c) %}
-                    {% endfor %}
-                    {% set history_sql %}
-                from (
-                    {% for off in tt.offsets %}
-                    select {{ col_list }}
-                    from {{ src_table }} at(offset => -{{ off }})
-                    where {{ ts_column }} >= {{ start_dt_sql }}
-                      and {{ ts_column }} <  {{ end_excl_sql }}
-                    {{ 'union' if not loop.last }}
-                    {% endfor %}
-                ) h
-                where not exists (
-                        select 1
-                        from {{ src_table }} s
-                        where s.{{ ts_column }} = h.{{ ts_column }}
-                          and hash({{ hash_cols_s | join(', ') }}) = hash({{ hash_cols_h | join(', ') }})
-                )
-                    {% endset %}
-                    {% set tt.history_sql = history_sql %}
-                    {% set tt.cnt = run_query("select count(*) " ~ tt.history_sql).rows[0][0] %}
+                    {% set tt.enabled = true %}
                     {{ log('    Time travel    : ' ~ tt.offsets | length ~ ' snapshots over last '
-                           ~ ((tt.max_sec / 86400) | round(1)) ~ ' days (retention ' ~ ret_days ~ ' days) -> '
-                           ~ tt.cnt ~ ' rows no longer in source', info=True) }}
+                           ~ ((tt.max_sec / 86400) | round(1)) ~ ' days (retention ' ~ ret_days
+                           ~ ' days), one statement per snapshot', info=True) }}
                 {% endif %}
             {% endif %}
+            {% set hash_cols_h = [] %}{% set hash_cols_a = [] %}
+            {% for c in col_list.split(', ') %}
+                {% do hash_cols_h.append('h.' ~ c) %}{% do hash_cols_a.append('a.' ~ c) %}
+            {% endfor %}
 
-            {% if new_cnt + tt.cnt == 0 %}
+            {% if new_cnt == 0 and not tt.enabled %}
 
                 {% set r.status = 'NO_DATA' %}
             {% set r.rows   = 0 %}
@@ -390,7 +375,9 @@
             {% elif dry_run %}
 
                 {{ log('    [DRY RUN] structure OK; would copy ' ~ new_cnt ~ ' current rows'
-                       ~ (' + ' ~ tt.cnt ~ ' time-travel rows' if tt.history_sql else ''), info=True) }}
+                       ~ (' + recover deleted/changed rows from ' ~ tt.offsets | length
+                          ~ ' time-travel snapshots (not counted in dry run - too expensive)'
+                          if tt.enabled else ''), info=True) }}
 
             {% else %}
 
@@ -404,7 +391,6 @@ execute immediate $$
 declare
     v_expected  integer default 0;
     v_inserted  integer default 0;
-    v_tt_exp    integer default 0;
     v_tt_ins    integer default 0;
 begin
     begin transaction;
@@ -426,25 +412,30 @@ begin
         rollback;
         return 'FAILED|0|Copy count mismatch: expected=' || v_expected || ', inserted=' || v_inserted;
     end if;
-{% if tt.history_sql %}
-    -- First run only: rows recovered via Time Travel (not in current source)
-    select count(*) into :v_tt_exp
-    {{ tt.history_sql }};
-
+{% if tt.enabled %}
+    -- First run only: recover rows that are no longer in the source, one
+    -- snapshot per statement. Current rows were just copied above, so a row is
+    -- added only if an identical row (hash of all columns + INSRT_TS) is not
+    -- already in the archive table - this also de-duplicates across snapshots.
+{% for off in tt.offsets %}
     insert into {{ archive_table }}
         ({{ col_list }}, ARCHIVE_DATE, ARCHIVE_RUN_TS, ARCHIVE_BATCH_ID)
-    select
+    select distinct
         {% for c in col_list.split(', ') %}h.{{ c }}, {% endfor %}
         '{{ run_date }}',
         current_timestamp(),
         '{{ archive_batch_id }}_TT'
-    {{ tt.history_sql }};
-    v_tt_ins := SQLROWCOUNT;
-
-    if (v_tt_ins != v_tt_exp) then
-        rollback;
-        return 'FAILED|0|Time travel count mismatch: expected=' || v_tt_exp || ', inserted=' || v_tt_ins;
-    end if;
+    from {{ src_table }} at(offset => -{{ off }}) h
+    where h.{{ ts_column }} >= {{ start_dt_sql }}
+      and h.{{ ts_column }} <  {{ end_excl_sql }}
+      and not exists (
+            select 1
+            from {{ archive_table }} a
+            where a.{{ ts_column }} = h.{{ ts_column }}
+              and hash({{ hash_cols_a | join(', ') }}) = hash({{ hash_cols_h | join(', ') }})
+      );
+    v_tt_ins := v_tt_ins + SQLROWCOUNT;
+{% endfor %}
 {% endif %}
     commit;
     return 'SUCCESS|' || (v_inserted + v_tt_ins) || '|' || v_tt_ins;
