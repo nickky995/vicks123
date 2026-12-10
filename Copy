@@ -1,7 +1,7 @@
 {#- ======================================================================
     archive_historical_records
     ----------------------------------------------------------------------
-    COPY-ONLY archive: copies new rows from each active table in the archive
+    COPY-ONLY archive (formerly copy_historical_records): copies new rows from each active table in the archive
     config into <tgt_database>.<tgt_schema>.<table>_ARCHIVE.
     Source tables are NEVER modified (no delete).
 
@@ -20,8 +20,11 @@
       - Re-running       : finds nothing new -> NO_DATA, never duplicates
 
     Same safety as archive_historical_records:
-      - read-only structure check (both tables exist, archive = source
-        columns in same order + ARCHIVE_DATE, ARCHIVE_RUN_TS, ARCHIVE_BATCH_ID)
+      - read-only structure check (both tables exist; columns are matched
+        BY NAME, any order; archive needs ARCHIVE_DATE, ARCHIVE_RUN_TS,
+        ARCHIVE_BATCH_ID; a source column missing from the archive table fails
+        the table unless allow_missing_columns=true; archive-only columns
+        are left null)
       - each table in its own Snowflake Scripting block with EXCEPTION
         handler: a failure rolls back that table only and the run continues
       - one row per table in <recon_database>.<recon_schema>.ARCHIVE_RUN_LOG
@@ -29,10 +32,6 @@
     Archive tables are pre-created; this macro runs no DDL.
 
     Self-contained: no helper macros required.
-
-    !! Use EITHER this macro OR archive_historical_records for a given table,
-       not both: if a table is copied here and later moved by the archive
-       macro, its rows would be in the archive table twice.
 
     start_date (archive_date) : YYYYMMDD inclusive. Default 20260401.
         --args archive_date > --vars archive_date > env DBT_ARCHIVE_DATE
@@ -49,6 +48,8 @@
                                 and its age. Recovered rows get ARCHIVE_BATCH_ID
                                 ending in _TT.
     time_travel_step_days     : snapshot interval in days (default 1)
+    allow_missing_columns     : default false. true = copy only the columns
+                                that exist in both tables (others skipped, logged)
 
     Usage:
       dbt run-operation archive_historical_records
@@ -64,6 +65,7 @@
         lookback_days=7,
         time_travel_days=90,
         time_travel_step_days=1,
+        allow_missing_columns=false,
         config_table=none,
         table_name=none,
         ts_column='INSRT_TS',
@@ -199,7 +201,8 @@
 
         {{ log('[' ~ loop.index ~ '/' ~ loop.length ~ '] ' ~ src_table ~ '  ->  ' ~ archive_table, info=True) }}
 
-        {# ---- 5a. Structure check + ordered source column list (read-only) ---- #}
+        {# ---- 5a. Structure check (read-only). Columns are matched BY NAME;  ---- #}
+        {# ----      order in the archive table does not matter.               ---- #}
         {% set struct_sql %}
             with s as (
                 select column_name, ordinal_position
@@ -207,32 +210,32 @@
                 where table_schema = '{{ schema_name }}' and table_name = '{{ source_table }}'
             ),
             a as (
-                select column_name, ordinal_position
+                select column_name
                 from {{ tgt_db }}.information_schema.columns
                 where table_schema = '{{ tgt_schema }}' and table_name = '{{ archive_table_name }}'
-            ),
-            n as (select count(*) as c from s)
+            )
             select
-                (select c from n)                                          as src_cols,
+                (select count(*) from s)                                   as src_cols,
                 (select count(*) from a)                                   as arc_cols,
-                (select count(*) from s join a
-                    on s.ordinal_position = a.ordinal_position
-                   and s.column_name      = a.column_name)                 as matched_cols,
-                (select coalesce(listagg(column_name, ',')
-                        within group (order by ordinal_position), '')
-                   from a where ordinal_position > (select c from n))      as extra_cols,
-                (select left(coalesce(listagg(
-                            '#' || coalesce(s.ordinal_position, a.ordinal_position) || ' '
-                            || coalesce(s.column_name, '<none>') || ' vs '
-                            || coalesce(a.column_name, '<none>'), ', ')
-                        within group (order by coalesce(s.ordinal_position, a.ordinal_position)), ''), 500)
-                   from s full outer join a on s.ordinal_position = a.ordinal_position
-                   where coalesce(s.ordinal_position, a.ordinal_position) <= (select c from n)
-                     and (s.column_name is distinct from a.column_name))   as mismatches,
-                (select coalesce(listagg('"' || column_name || '"', ', ')
-                        within group (order by ordinal_position), '')
-                   from s)                                                 as src_col_list,
-                (select count(*) from s where column_name = '{{ ts_column | upper }}') as has_ts,
+                -- source columns with no same-named column in the archive table
+                (select coalesce(listagg(s.column_name, ', ')
+                        within group (order by s.ordinal_position), '')
+                   from s where s.column_name not in (select column_name from a)) as missing_in_archive,
+                -- archive-only columns (left null), excluding the 3 archive audit columns
+                (select coalesce(listagg(a.column_name, ', ')
+                        within group (order by a.column_name), '')
+                   from a where a.column_name not in (select column_name from s)
+                     and a.column_name not in ('ARCHIVE_DATE','ARCHIVE_RUN_TS','ARCHIVE_BATCH_ID')) as archive_only,
+                -- the 3 archive audit columns must exist (any position)
+                (select count(*) from a
+                  where column_name in ('ARCHIVE_DATE','ARCHIVE_RUN_TS','ARCHIVE_BATCH_ID'))       as audit_cols,
+                -- common columns, in source order, quoted
+                (select coalesce(listagg('"' || s.column_name || '"', ', ')
+                        within group (order by s.ordinal_position), '')
+                   from s where s.column_name in (select column_name from a)) as common_col_list,
+                (select count(*) from s
+                  where column_name = '{{ ts_column | upper }}'
+                    and column_name in (select column_name from a))         as has_ts,
                 (select retention_time
                    from {{ database_name }}.information_schema.tables
                   where table_schema = '{{ schema_name }}' and table_name = '{{ source_table }}') as retention_days,
@@ -242,27 +245,37 @@
         {% endset %}
 
         {% set st = run_query(struct_sql).rows[0] %}
-        {% set src_cols = st[0] %}
-        {% set arc_cols = st[1] %}
-        {% set matched  = st[2] %}
-        {% set extra    = st[3] %}
-        {% set mism     = st[4] %}
-        {% set col_list = st[5] %}
-        {% set has_ts   = st[6] %}
-        {% set ret_days = (st[7] or 0) | int %}
-        {% set age_sec  = (st[8] or 0) | int %}
+        {% set src_cols     = st[0] %}
+        {% set arc_cols     = st[1] %}
+        {% set missing      = st[2] %}
+        {% set archive_only = st[3] %}
+        {% set audit_cols   = st[4] %}
+        {% set col_list     = st[5] %}
+        {% set has_ts       = st[6] %}
+        {% set ret_days     = (st[7] or 0) | int %}
+        {% set age_sec      = (st[8] or 0) | int %}
 
         {% set struct_err = none %}
         {% if src_cols == 0 %}
             {% set struct_err = 'Source table ' ~ src_table ~ ' not found (or no access)' %}
         {% elif arc_cols == 0 %}
             {% set struct_err = 'Archive table ' ~ archive_table ~ ' not found (or no access)' %}
+        {% elif audit_cols != 3 %}
+            {% set struct_err = 'Archive table must have columns ARCHIVE_DATE, ARCHIVE_RUN_TS, ARCHIVE_BATCH_ID' %}
         {% elif has_ts == 0 %}
-            {% set struct_err = 'Column ' ~ ts_column ~ ' not found in ' ~ src_table %}
-        {% elif matched != src_cols %}
-            {% set struct_err = 'Column order/name mismatch vs source: ' ~ mism %}
-        {% elif extra != 'ARCHIVE_DATE,ARCHIVE_RUN_TS,ARCHIVE_BATCH_ID' %}
-            {% set struct_err = 'Archive table must end with ARCHIVE_DATE,ARCHIVE_RUN_TS,ARCHIVE_BATCH_ID; found: ' ~ (extra or '<none>') %}
+            {% set struct_err = 'Column ' ~ ts_column ~ ' must exist in both ' ~ src_table ~ ' and ' ~ archive_table %}
+        {% elif missing and not allow_missing_columns %}
+            {% set struct_err = 'Source columns missing in archive table (data would be lost): ' ~ missing
+                                ~ '. Add them to ' ~ archive_table ~ ' or run with allow_missing_columns=true' %}
+        {% endif %}
+
+        {% if not struct_err %}
+            {% if missing %}
+                {{ log('    WARNING : not copied (missing in archive): ' ~ missing, info=True) }}
+            {% endif %}
+            {% if archive_only %}
+                {{ log('    Note    : archive-only columns left null: ' ~ archive_only, info=True) }}
+            {% endif %}
         {% endif %}
 
         {% if struct_err %}
@@ -400,8 +413,9 @@ begin
     {{ candidate_sql }};
 
     insert into {{ archive_table }}
+        ({{ col_list }}, ARCHIVE_DATE, ARCHIVE_RUN_TS, ARCHIVE_BATCH_ID)
     select
-        s.*,
+        {% for c in col_list.split(', ') %}s.{{ c }}, {% endfor %}
         '{{ run_date }}',
         current_timestamp(),
         '{{ archive_batch_id }}'
@@ -418,8 +432,9 @@ begin
     {{ tt.history_sql }};
 
     insert into {{ archive_table }}
+        ({{ col_list }}, ARCHIVE_DATE, ARCHIVE_RUN_TS, ARCHIVE_BATCH_ID)
     select
-        h.*,
+        {% for c in col_list.split(', ') %}h.{{ c }}, {% endfor %}
         '{{ run_date }}',
         current_timestamp(),
         '{{ archive_batch_id }}_TT'
