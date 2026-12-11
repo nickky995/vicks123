@@ -1,7 +1,7 @@
 {#- ======================================================================
     archive_historical_records
     ----------------------------------------------------------------------
-    COPY-ONLY archive (formerly copy_historical_records): copies new rows from each active table in the archive
+    
     config into <tgt_database>.<tgt_schema>.<table>_ARCHIVE.
     Source tables are NEVER modified (no delete).
 
@@ -45,8 +45,11 @@
                                 source (deleted / overwritten), reading one
                                 Snowflake Time Travel snapshot per statement,
                                 de-duplicated against the archive table.
-                                Runs inside the protected block: a Snowflake
-                                error fails only that table.
+                                Each snapshot is its own short statement
+                                (avoids statement timeouts). Time travel stays
+                                PENDING until the table has one fully
+                                successful run, so an interrupted run resumes
+                                next time without duplicates.
                                 Capped by the table's DATA_RETENTION_TIME_IN_DAYS
                                 and its age. Recovered rows get ARCHIVE_BATCH_ID
                                 ending in _TT.
@@ -340,8 +343,20 @@
             {# caught by the block's exception handler.                   #}
             {#----------------------------------------------------------#}
             {% set tt = namespace(offsets=[], max_sec=0, enabled=false) %}
-            {% set first_run = pr[0] is none %}
-            {% if first_run and time_travel_days and (time_travel_days | int) > 0 %}
+            {# Time travel is PENDING until this table has had one fully successful
+               copy run (logged SUCCESS). So a run that is interrupted part-way
+               through time travel resumes next run; re-reading a snapshot is
+               safe because rows already in the archive are skipped. #}
+            {% set tt_pending = false %}
+            {% if time_travel_days and (time_travel_days | int) > 0 %}
+                {% set tt_pending = run_query(
+                        "select count(*) from " ~ run_log_table
+                        ~ " where database_name = '" ~ database_name ~ "' and schema_name = '" ~ schema_name
+                        ~ "' and table_name = '" ~ source_table
+                        ~ "' and status = 'SUCCESS' and archive_batch_id like 'COPY%'"
+                    ).rows[0][0] == 0 %}
+            {% endif %}
+            {% if tt_pending %}
                 {% set tt.max_sec = [ (time_travel_days | int) * 86400,
                                       ret_days * 86400 - 3600,
                                       age_sec - 3600 ] | min %}
@@ -391,7 +406,6 @@ execute immediate $$
 declare
     v_expected  integer default 0;
     v_inserted  integer default 0;
-    v_tt_ins    integer default 0;
 begin
     begin transaction;
 
@@ -412,12 +426,36 @@ begin
         rollback;
         return 'FAILED|0|Copy count mismatch: expected=' || v_expected || ', inserted=' || v_inserted;
     end if;
-{% if tt.enabled %}
-    -- First run only: recover rows that are no longer in the source, one
-    -- snapshot per statement. Current rows were just copied above, so a row is
-    -- added only if an identical row (hash of all columns + INSRT_TS) is not
-    -- already in the archive table - this also de-duplicates across snapshots.
-{% for off in tt.offsets %}
+    commit;
+    return 'SUCCESS|' || v_inserted || '|';
+
+exception
+    when other then
+        rollback;
+        return 'FAILED|0|SQL error ' || sqlcode || ' (' || sqlstate || '): ' || sqlerrm;
+end;
+$$
+                {% endset %}
+
+                {% set result_txt = run_query(copy_block).rows[0][0] | string %}
+                {% set parts    = result_txt.split('|', 2) %}
+                {% set t_status = parts[0] %}
+                {% set t_rows   = (parts[1] if parts | length > 1 else 0) | int %}
+                {% set t_msg    = (parts[2] if parts | length > 2 else '') | trim %}
+
+                {#----------------------------------------------------------#}
+                {# 5c. Time travel: ONE short statement per snapshot, each  #}
+                {#     atomic on its own (single INSERT, autocommit) and    #}
+                {#     wrapped in an exception handler. Keeps every query    #}
+                {#     well under the warehouse statement timeout.           #}
+                {#----------------------------------------------------------#}
+                {% set tr = namespace(rows=0, err=none, done=0) %}
+                {% if t_status == 'SUCCESS' and tt.enabled %}
+                    {% for off in tt.offsets %}
+                        {% if tr.err is none %}
+                            {% set snap_block %}
+execute immediate $$
+begin
     insert into {{ archive_table }}
         ({{ col_list }}, ARCHIVE_DATE, ARCHIVE_RUN_TS, ARCHIVE_BATCH_ID)
     select distinct
@@ -434,25 +472,37 @@ begin
             where a.{{ ts_column }} = h.{{ ts_column }}
               and hash({{ hash_cols_a | join(', ') }}) = hash({{ hash_cols_h | join(', ') }})
       );
-    v_tt_ins := v_tt_ins + SQLROWCOUNT;
-{% endfor %}
-{% endif %}
-    commit;
-    return 'SUCCESS|' || (v_inserted + v_tt_ins) || '|' || v_tt_ins;
-
+    return 'OK|' || SQLROWCOUNT;
 exception
     when other then
-        rollback;
-        return 'FAILED|0|SQL error ' || sqlcode || ' (' || sqlstate || '): ' || sqlerrm;
+        return 'ERR|SQL error ' || sqlcode || ' (' || sqlstate || '): ' || sqlerrm;
 end;
 $$
-                {% endset %}
-
-                {% set result_txt = run_query(copy_block).rows[0][0] | string %}
-                {% set parts    = result_txt.split('|', 2) %}
-                {% set t_status = parts[0] %}
-                {% set t_rows   = (parts[1] if parts | length > 1 else 0) | int %}
-                {% set t_msg    = (parts[2] if parts | length > 2 else '') | trim %}
+                            {% endset %}
+                            {% set snap_res = (run_query(snap_block).rows[0][0] | string).split('|', 1) %}
+                            {% if snap_res[0] == 'OK' %}
+                                {% set tr.rows = tr.rows + (snap_res[1] | int) %}
+                                {% set tr.done = tr.done + 1 %}
+                                {% if (snap_res[1] | int) > 0 or loop.last or loop.index % 10 == 0 %}
+                                    {{ log('      snapshot ' ~ loop.index ~ '/' ~ loop.length ~ ' (-'
+                                           ~ ((off / 86400) | round(1)) ~ 'd): +' ~ snap_res[1]
+                                           ~ ' rows (time-travel total ' ~ tr.rows ~ ')', info=True) }}
+                                {% endif %}
+                            {% else %}
+                                {% set tr.err = 'Time travel stopped at snapshot ' ~ loop.index ~ '/' ~ loop.length
+                                                ~ ' (current rows and ' ~ tr.rows ~ ' recovered rows are saved;'
+                                                ~ ' next run resumes): ' ~ (snap_res[1] if snap_res | length > 1 else snap_res[0]) %}
+                            {% endif %}
+                        {% endif %}
+                    {% endfor %}
+                    {% set t_rows = t_rows + tr.rows %}
+                    {% if tr.err %}
+                        {% set t_status = 'FAILED' %}
+                        {% set t_msg = tr.err %}
+                    {% else %}
+                        {% set t_msg = tr.rows | string %}
+                    {% endif %}
+                {% endif %}
 
                 {% if t_status == 'SUCCESS' %}
                     {% set ns.success = ns.success + 1 %}
@@ -467,7 +517,7 @@ $$
                 {% endif %}
 
                 {% set r.status = t_status %}
-            {% set r.rows   = t_rows if t_status == 'SUCCESS' else 0 %}
+            {% set r.rows   = t_rows if (t_status == 'SUCCESS' or tr.err) else 0 %}
             {% set r.msg    = (t_msg or none) if t_status != 'SUCCESS' else none %}
 
             {% endif %}
